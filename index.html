@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>音波形 ジェネレーター ビジュアライザー</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { margin: 0; overflow: hidden; background: #0a0a1a; }
+  canvas { display: block; }
+  input[type=range] { accent-color: #818cf8; width: 100%; }
+  .wave-label { font-size: 10px; }
+  .oscillator-card { border: 1px solid rgba(129,140,248,0.3); }
+  input[type=checkbox] { accent-color: #818cf8; }
+</style>
+</head>
+<body class="text-white h-screen flex flex-col">
+
+<!-- Header -->
+<div class="flex items-center justify-between px-4 py-2 bg-gray-900 border-b border-gray-700 flex-shrink-0" role="banner">
+  <span class="text-sm font-bold text-indigo-400">🎵 音波形 ジェネレーター ビジュアライザー</span>
+  <div class="flex gap-2">
+    <button id="play-btn"
+      class="px-4 py-1 text-xs bg-indigo-600 hover:bg-indigo-500 rounded font-bold"
+      aria-label="再生/停止" onclick="togglePlay()" tabindex="0">▶ 再生</button>
+    <button class="px-3 py-1 text-xs bg-gray-700 hover:bg-gray-600 rounded"
+      aria-label="全てリセット" onclick="resetAll()" tabindex="0">↺ リセット</button>
+    <span class="text-xs text-gray-400 self-center" id="mode-label">合成波</span>
+  </div>
+</div>
+
+<!-- Main area -->
+<div class="flex flex-1 overflow-hidden">
+
+  <!-- Left: Controls -->
+  <div class="flex flex-col gap-2 p-3 bg-gray-900 border-r border-gray-700 overflow-y-auto flex-shrink-0" style="width:280px" role="group" aria-label="波形パラメーター">
+
+    <!-- Display mode -->
+    <div class="text-xs text-gray-400 uppercase tracking-widest mb-1">表示モード</div>
+    <div class="flex gap-2 mb-2">
+      <button class="flex-1 px-2 py-1 text-xs rounded border border-gray-600 hover:bg-gray-700"
+        id="mode-composite" onclick="setMode('composite')" aria-label="合成波表示" tabindex="0">合成波</button>
+      <button class="flex-1 px-2 py-1 text-xs rounded border border-gray-600 hover:bg-gray-700"
+        id="mode-fourier" onclick="setMode('fourier')" aria-label="各成分表示" tabindex="0">各成分</button>
+      <button class="flex-1 px-2 py-1 text-xs rounded border border-gray-600 hover:bg-gray-700"
+        id="mode-both" onclick="setMode('both')" aria-label="重ね合わせ表示" tabindex="0">重ね</button>
+    </div>
+
+    <!-- Oscillators -->
+    <div class="text-xs text-gray-400 uppercase tracking-widest mb-1">オシレーター（4基）</div>
+
+    <div id="osc-list" class="flex flex-col gap-2"></div>
+  </div>
+
+  <!-- Right: Canvas -->
+  <div class="flex-1 flex flex-col">
+    <canvas id="c" tabindex="0"
+      aria-label="波形表示キャンバス。合成波形・フーリエ成分・位相を表示"></canvas>
+    <div class="flex-shrink-0 bg-gray-900 border-t border-gray-700 px-4 py-1 text-xs text-gray-500">
+      <span id="info-bar">合成波形を表示中</span>
+    </div>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H;
+
+// Wave types
+const WAVE_TYPES = ['sine', 'square', 'triangle', 'sawtooth'];
+const WAVE_LABELS = { sine: 'サイン波', square: '矩形波', triangle: '三角波', sawtooth: 'ノコギリ波' };
+const WAVE_EMOJIS = { sine: '〜', square: '⊓', triangle: '△', sawtooth: '╱' };
+
+// Oscillators
+const OSC_COLORS = ['#818cf8', '#34d399', '#fbbf24', '#f87171'];
+
+let oscillators = [
+  { type: 'sine',     freq: 1, amp: 0.8, phase: 0, enabled: true },
+  { type: 'square',   freq: 2, amp: 0.3, phase: 0, enabled: false },
+  { type: 'triangle', freq: 3, amp: 0.2, phase: 0, enabled: false },
+  { type: 'sawtooth', freq: 4, amp: 0.15, phase: 0, enabled: false },
+];
+
+let displayMode = 'composite'; // 'composite' | 'fourier' | 'both'
+let isPlaying = false;
+let audioCtx = null;
+let audioNodes = [];
+let animPhase = 0;
+let animId;
+
+// Build wave sample
+function waveFunc(type, t) {
+  switch (type) {
+    case 'sine':     return Math.sin(t);
+    case 'square':   return Math.sign(Math.sin(t));
+    case 'triangle': return (2 / Math.PI) * Math.asin(Math.sin(t));
+    case 'sawtooth': return (t % (Math.PI * 2)) / Math.PI - 1;
+    default:         return 0;
+  }
+}
+
+function getSamples(osc, N, phase_offset) {
+  const samples = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const t = (i / N) * Math.PI * 2 * osc.freq + osc.phase + phase_offset;
+    samples[i] = osc.amp * waveFunc(osc.type, t);
+  }
+  return samples;
+}
+
+function getComposite(N, phase_offset) {
+  const sum = new Float32Array(N);
+  oscillators.forEach(osc => {
+    if (!osc.enabled) return;
+    const s = getSamples(osc, N, phase_offset);
+    for (let i = 0; i < N; i++) sum[i] += s[i];
+  });
+  return sum;
+}
+
+function resize() {
+  const container = canvas.parentElement;
+  W = canvas.width = container.clientWidth;
+  H = canvas.height = container.clientHeight - 28; // minus info bar
+}
+
+function drawWave(samples, yCenter, height, color, lineWidth = 2) {
+  const N = samples.length;
+  ctx.beginPath();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lineWidth;
+  for (let i = 0; i < N; i++) {
+    const x = (i / (N - 1)) * W;
+    const y = yCenter - samples[i] * height * 0.45;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+}
+
+function drawGrid(yCenter, height, label, color) {
+  // Zero line
+  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 8]);
+  ctx.beginPath();
+  ctx.moveTo(0, yCenter);
+  ctx.lineTo(W, yCenter);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Amplitude lines (+1 / -1)
+  ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+  [0.45, -0.45].forEach(f => {
+    ctx.beginPath();
+    ctx.moveTo(0, yCenter + f * height);
+    ctx.lineTo(W, yCenter + f * height);
+    ctx.stroke();
+  });
+
+  // Label
+  ctx.fillStyle = color + 'aa';
+  ctx.font = 'bold 11px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(label, 8, yCenter - height * 0.45 + 16);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Background
+  ctx.fillStyle = '#0a0a1a';
+  ctx.fillRect(0, 0, W, H);
+
+  const N = Math.max(512, W);
+  const phase_offset = animPhase;
+
+  if (displayMode === 'composite') {
+    const samples = getComposite(N, phase_offset);
+    drawGrid(H / 2, H, '合成波', '#818cf8');
+    drawWave(samples, H / 2, H, '#818cf8', 2.5);
+
+    // Glow effect
+    ctx.globalAlpha = 0.3;
+    drawWave(samples, H / 2, H, '#a5b4fc', 6);
+    ctx.globalAlpha = 1;
+
+  } else if (displayMode === 'fourier') {
+    const enabled = oscillators.filter(o => o.enabled);
+    const count = enabled.length || 1;
+    const bandH = H / count;
+
+    enabled.forEach((osc, i) => {
+      const yc = bandH * (i + 0.5);
+      const color = OSC_COLORS[oscillators.indexOf(osc)];
+      const samples = getSamples(osc, N, phase_offset);
+      drawGrid(yc, bandH, `${WAVE_EMOJIS[osc.type]} ${WAVE_LABELS[osc.type]} × ${osc.freq}Hz  A=${osc.amp.toFixed(2)}`, color);
+      drawWave(samples, yc, bandH, color, 2);
+    });
+
+  } else { // both
+    // Top half: individual
+    const enabled = oscillators.filter(o => o.enabled);
+    const count = enabled.length || 1;
+    const topH = H * 0.55;
+    const bandH = topH / count;
+
+    enabled.forEach((osc, i) => {
+      const yc = bandH * (i + 0.5);
+      const color = OSC_COLORS[oscillators.indexOf(osc)];
+      const samples = getSamples(osc, N, phase_offset);
+      drawGrid(yc, bandH * 0.9, `${WAVE_LABELS[osc.type]}`, color);
+      ctx.globalAlpha = 0.85;
+      drawWave(samples, yc, bandH * 0.9, color, 1.5);
+      ctx.globalAlpha = 1;
+    });
+
+    // Divider
+    ctx.strokeStyle = 'rgba(129,140,248,0.3)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([8, 8]);
+    ctx.beginPath();
+    ctx.moveTo(0, topH);
+    ctx.lineTo(W, topH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Bottom half: composite
+    const yc = topH + (H - topH) * 0.5;
+    const compH = H - topH;
+    const composite = getComposite(N, phase_offset);
+    drawGrid(yc, compH, '合成波', '#818cf8');
+    drawWave(composite, yc, compH * 0.9, '#818cf8', 2.5);
+    ctx.globalAlpha = 0.25;
+    drawWave(composite, yc, compH * 0.9, '#c7d2fe', 7);
+    ctx.globalAlpha = 1;
+  }
+
+  // Info
+  const enabledCount = oscillators.filter(o => o.enabled).length;
+  const freqs = oscillators.filter(o => o.enabled).map(o => `${o.freq}Hz`).join(' + ');
+  document.getElementById('info-bar').textContent =
+    `有効: ${enabledCount}基 | 周波数: ${freqs || 'なし'} | モード: ${WAVE_LABELS[oscillators.find(o=>o.enabled)?.type||'sine']||'-'}`;
+}
+
+function animate() {
+  animId = requestAnimationFrame(animate);
+  if (isPlaying) animPhase += 0.04;
+  draw();
+}
+
+// Audio
+function startAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  stopAudio();
+  const masterGain = audioCtx.createGain();
+  masterGain.gain.setValueAtTime(0.3 / Math.max(1, oscillators.filter(o=>o.enabled).length), audioCtx.currentTime);
+  masterGain.connect(audioCtx.destination);
+
+  oscillators.forEach(osc => {
+    if (!osc.enabled) return;
+    const node = audioCtx.createOscillator();
+    node.type = osc.type === 'sawtooth' ? 'sawtooth' : osc.type;
+    node.frequency.setValueAtTime(110 * osc.freq, audioCtx.currentTime);
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(osc.amp, audioCtx.currentTime);
+    node.connect(gain);
+    gain.connect(masterGain);
+    node.start();
+    audioNodes.push({ node, gain });
+  });
+}
+
+function stopAudio() {
+  audioNodes.forEach(({ node }) => { try { node.stop(); } catch(e) {} });
+  audioNodes = [];
+}
+
+function togglePlay() {
+  isPlaying = !isPlaying;
+  const btn = document.getElementById('play-btn');
+  if (isPlaying) {
+    btn.textContent = '⏸ 停止';
+    btn.classList.replace('bg-indigo-600', 'bg-red-700');
+    startAudio();
+  } else {
+    btn.textContent = '▶ 再生';
+    btn.classList.replace('bg-red-700', 'bg-indigo-600');
+    stopAudio();
+  }
+}
+
+function setMode(mode) {
+  displayMode = mode;
+  document.querySelectorAll('[id^="mode-"]').forEach(b => {
+    b.classList.remove('bg-indigo-700', 'border-indigo-500');
+    b.classList.add('border-gray-600');
+  });
+  const btn = document.getElementById(`mode-${mode}`);
+  if (btn) {
+    btn.classList.add('bg-indigo-700', 'border-indigo-500');
+    btn.classList.remove('border-gray-600');
+  }
+  document.getElementById('mode-label').textContent =
+    mode === 'composite' ? '合成波' : mode === 'fourier' ? '各成分' : '重ね合わせ';
+}
+
+function resetAll() {
+  oscillators = [
+    { type: 'sine',     freq: 1, amp: 0.8, phase: 0, enabled: true },
+    { type: 'square',   freq: 2, amp: 0.3, phase: 0, enabled: false },
+    { type: 'triangle', freq: 3, amp: 0.2, phase: 0, enabled: false },
+    { type: 'sawtooth', freq: 4, amp: 0.15, phase: 0, enabled: false },
+  ];
+  if (isPlaying) { stopAudio(); startAudio(); }
+  buildOscUI();
+}
+
+function buildOscUI() {
+  const container = document.getElementById('osc-list');
+  container.innerHTML = '';
+
+  oscillators.forEach((osc, i) => {
+    const color = OSC_COLORS[i];
+    const card = document.createElement('div');
+    card.className = 'oscillator-card rounded p-2 bg-gray-800';
+    card.style.borderColor = color + '55';
+    card.innerHTML = `
+      <div class="flex items-center gap-2 mb-2">
+        <input type="checkbox" id="osc-en-${i}" ${osc.enabled ? 'checked' : ''}
+          aria-label="オシレーター${i+1}有効/無効" tabindex="0">
+        <span class="text-xs font-bold" style="color:${color}">${WAVE_EMOJIS[osc.type]} OSC ${i+1}</span>
+        <select id="osc-type-${i}" class="ml-auto bg-gray-700 text-xs text-white rounded px-1 py-0.5 border border-gray-600"
+          aria-label="波形タイプ" tabindex="0">
+          ${WAVE_TYPES.map(t => `<option value="${t}" ${osc.type===t?'selected':''}>${WAVE_LABELS[t]}</option>`).join('')}
+        </select>
+      </div>
+      <div class="grid grid-cols-3 gap-1 text-xs text-gray-400">
+        <span>周波数</span>
+        <input type="range" id="osc-freq-${i}" min="1" max="8" step="1" value="${osc.freq}"
+          class="col-span-2" aria-label="周波数" tabindex="0">
+
+        <span>振幅</span>
+        <input type="range" id="osc-amp-${i}" min="0" max="1" step="0.01" value="${osc.amp}"
+          class="col-span-2" aria-label="振幅" tabindex="0">
+
+        <span>位相</span>
+        <input type="range" id="osc-phase-${i}" min="0" max="6.28" step="0.01" value="${osc.phase}"
+          class="col-span-2" aria-label="位相" tabindex="0">
+      </div>
+      <div class="text-xs text-gray-500 mt-1" id="osc-info-${i}">
+        f=${osc.freq}Hz A=${osc.amp.toFixed(2)} φ=${osc.phase.toFixed(2)}
+      </div>
+    `;
+    container.appendChild(card);
+
+    // Bind events
+    const updateInfo = () => {
+      document.getElementById(`osc-info-${i}`).textContent =
+        `f=${oscillators[i].freq}Hz A=${oscillators[i].amp.toFixed(2)} φ=${oscillators[i].phase.toFixed(2)}`;
+    };
+
+    document.getElementById(`osc-en-${i}`).addEventListener('change', e => {
+      oscillators[i].enabled = e.target.checked;
+      if (isPlaying) { stopAudio(); startAudio(); }
+    });
+    document.getElementById(`osc-type-${i}`).addEventListener('change', e => {
+      oscillators[i].type = e.target.value;
+      if (isPlaying) { stopAudio(); startAudio(); }
+    });
+    document.getElementById(`osc-freq-${i}`).addEventListener('input', e => {
+      oscillators[i].freq = +e.target.value;
+      updateInfo();
+      if (isPlaying) { stopAudio(); startAudio(); }
+    });
+    document.getElementById(`osc-amp-${i}`).addEventListener('input', e => {
+      oscillators[i].amp = +e.target.value;
+      updateInfo();
+      if (isPlaying && audioNodes[i]) {
+        audioNodes[i].gain.gain.setValueAtTime(+e.target.value, audioCtx.currentTime);
+      }
+    });
+    document.getElementById(`osc-phase-${i}`).addEventListener('input', e => {
+      oscillators[i].phase = +e.target.value;
+      updateInfo();
+    });
+  });
+}
+
+// Keyboard shortcuts
+document.addEventListener('keydown', e => {
+  if (e.target === canvas || e.target === document.body) {
+    if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+    if (e.key === '1') setMode('composite');
+    if (e.key === '2') setMode('fourier');
+    if (e.key === '3') setMode('both');
+  }
+});
+
+window.addEventListener('resize', () => { resize(); });
+
+resize();
+buildOscUI();
+setMode('composite');
+animate();
+</script>
+</body>
+</html>
